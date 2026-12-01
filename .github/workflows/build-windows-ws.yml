@@ -62,10 +62,15 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo test --manifest-path src-tauri/Cargo.toml --lib codex_ws
-          cargo test --manifest-path src-tauri/Cargo.toml --lib responses_websocket_handshake_is_answered_with_upgrade_required
-          cargo test --manifest-path src-tauri/Cargo.toml --lib browser_originated_requests_are_rejected
-          cargo test --manifest-path src-tauri/Cargo.toml --lib the_unified_official_proxy_route_is_a_custom_mirror_of_the_proxy
+          foreach ($filter in @(
+            'codex_ws',
+            'responses_websocket_handshake_is_answered_with_upgrade_required',
+            'browser_originated_requests_are_rejected',
+            'the_unified_official_proxy_route_is_a_custom_mirror_of_the_proxy'
+          )) {
+            cargo test --manifest-path src-tauri/Cargo.toml --lib $filter
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Build Tauri App (Windows x64)
         shell: pwsh

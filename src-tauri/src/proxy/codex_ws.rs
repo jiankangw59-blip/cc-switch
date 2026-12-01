@@ -461,7 +461,7 @@ fn spawn_ws_usage_log(state: &ProxyState, tracker: &TurnTracker, completed_event
         .and_then(|r| r.get("id"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(|id| format!("ws:{dedup_scope}:{id}"))
+        .map(|id| format!("ws:codex:{}:{id}", tracker.provider.id))
         .unwrap_or_else(|| usage.dedup_request_id(dedup_scope));
 
     let db = state.db.clone();
