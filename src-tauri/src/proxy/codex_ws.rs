@@ -225,6 +225,31 @@ async fn resolve_codex_oauth_token(
     Ok((token, Some(chatgpt_account_id)))
 }
 
+fn can_continue(body: &Value, bridge: bool, connected: Option<&str>, target: &str) -> bool {
+    body.get("previous_response_id").is_none_or(Value::is_null)
+        || (!bridge && connected == Some(target))
+}
+
+fn restore_summary(body: &mut Value) -> bool {
+    use super::providers::codex_compaction::{
+        compaction_item_replay_text, is_compaction_item, is_unrecognized_compaction_item,
+        user_message_item,
+    };
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for item in items {
+        if is_compaction_item(item) && !is_unrecognized_compaction_item(item) {
+            if let Some(summary) = compaction_item_replay_text(item) {
+                *item = user_message_item(&summary);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 async fn connect_upstream_ws(
     state: &ProxyState,
     provider: &Provider,
@@ -244,8 +269,8 @@ async fn connect_upstream_ws(
         .into_client_request()
         .map_err(|e| ProxyError::ForwardFailed(format!("Failed to build WS request: {e}")))?;
 
-    let official_passthrough = is_codex_official_provider(provider);
     let is_oauth = provider.is_codex_oauth();
+    let official_passthrough = !is_oauth && is_codex_official_provider(provider);
 
     // Copy non-hop-by-hop headers from Codex client.
     let req_headers = request.headers_mut();
@@ -257,10 +282,18 @@ async fn connect_upstream_ws(
         if key_str == "authorization" && !official_passthrough {
             continue;
         }
-        if !official_passthrough && !is_oauth && is_chatgpt_identity_header(key_str) {
+        if !official_passthrough && is_chatgpt_identity_header(key_str) {
             continue;
         }
         req_headers.insert(name.clone(), value.clone());
+    }
+
+    if let Some(ua) = provider
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.custom_user_agent_header().ok().flatten())
+    {
+        req_headers.insert(header::USER_AGENT, ua);
     }
 
     // Apply provider auth when not passing through the client's Official login.
@@ -336,15 +369,6 @@ async fn connect_upstream_ws(
         provider.name
     );
 
-    // Reflect active target in UI status map.
-    {
-        let mut current = state.current_providers.write().await;
-        current.insert(
-            "codex".to_string(),
-            (provider.id.clone(), provider.name.clone()),
-        );
-    }
-
     Ok(ws_stream)
 }
 
@@ -375,13 +399,17 @@ pub(crate) async fn handle_responses_websocket(
     };
 
     let default_provider = providers.into_iter().next().expect("checked non-empty");
-    if !provider_supports_upstream_websocket(&default_provider) {
+    // Stack selects its provider from the first response.create, after upgrade.
+    let stack_mode =
+        crate::mode::state::stack_mode(&crate::live::engine::DeviceStore::for_device(), "codex")
+            .unwrap_or(false);
+    if !stack_mode && !provider_supports_upstream_websocket(&default_provider) {
         return upgrade_required_response(
             "Active Codex provider does not support Responses over WebSocket; use HTTP",
         );
     }
 
-    if is_codex_official_provider(&default_provider) {
+    if !stack_mode && is_codex_official_provider(&default_provider) {
         let auth = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -512,17 +540,18 @@ fn spawn_ws_usage_log(state: &ProxyState, tracker: &TurnTracker, completed_event
 }
 
 /// Extract complete SSE `data:` payloads from an incremental UTF-8 buffer.
-pub(crate) fn drain_sse_data_events(buffer: &mut String) -> Vec<String> {
+pub(crate) fn drain_sse_data_events(buffer: &mut Vec<u8>) -> Vec<String> {
     let mut events = Vec::new();
-    while let Some(pos) = buffer.find('\n') {
-        let line = buffer[..pos].trim_end_matches('\r').to_string();
-        buffer.drain(..=pos);
+    while let Some(pos) = buffer.iter().position(|&byte| byte == b'\n') {
+        // HTTP chunks can split UTF-8 code points. Decode only complete lines.
+        let line = String::from_utf8_lossy(&buffer[..pos]);
         if let Some(rest) = line.strip_prefix("data:") {
             let data = rest.trim();
             if !data.is_empty() && data != "[DONE]" {
                 events.push(data.to_string());
             }
         }
+        buffer.drain(..=pos);
     }
     events
 }
@@ -607,11 +636,11 @@ async fn bridge_turn_via_http(
     }
 
     let mut body = resp.into_body();
-    let mut sse_buf = String::new();
+    let mut sse_buf = Vec::new();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|e| format!("Bridged SSE read error: {e}"))?;
         if let Ok(data) = frame.into_data() {
-            sse_buf.push_str(&String::from_utf8_lossy(&data));
+            sse_buf.extend_from_slice(&data);
             for event_json in drain_sse_data_events(&mut sse_buf) {
                 if client_tx
                     .send(AxumWsMessage::Text(event_json))
@@ -623,8 +652,8 @@ async fn bridge_turn_via_http(
             }
         }
     }
-    if !sse_buf.trim().is_empty() {
-        sse_buf.push('\n');
+    if !sse_buf.is_empty() {
+        sse_buf.push(b'\n');
         for event_json in drain_sse_data_events(&mut sse_buf) {
             let _ = client_tx.send(AxumWsMessage::Text(event_json)).await;
         }
@@ -690,12 +719,16 @@ async fn run_ws_session(
                                     tracker.first_token_ms =
                                         Some(tracker.started_at.elapsed().as_millis() as u64);
                                 }
-                                if text.contains("\"response.completed\"") {
-                                    if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                                        if val.get("type").and_then(Value::as_str) == Some("response.completed") {
-                                            spawn_ws_usage_log(&state, tracker, &val);
+                            }
+                            if let Ok(event) = serde_json::from_str::<Value>(&text) {
+                                match event.get("type").and_then(Value::as_str) {
+                                    Some("response.completed" | "response.failed" | "response.incomplete" | "response.cancelled") => {
+                                        if let Some(tracker) = current_turn.take() {
+                                            spawn_ws_usage_log(&state, &tracker, &event);
                                         }
                                     }
+                                    Some("error") => { current_turn = None; }
+                                    _ => {}
                                 }
                             }
                             if client_tx.send(AxumWsMessage::Text(text)).await.is_err() {
@@ -716,6 +749,12 @@ async fn run_ws_session(
                             if client_tx.send(AxumWsMessage::Pong(p)).await.is_err() {
                                 break;
                             }
+                        }
+                        Some(Ok(TungMessage::Close(_))) | Some(Err(_)) | None if current_turn.is_none() => {
+                            // Only reconnect on a new full turn. Never replay in-flight tools.
+                            upstream_rx = None;
+                            upstream_tx = None;
+                            upstream_provider_id = None;
                         }
                         Some(Ok(TungMessage::Close(c))) => {
                             let _ = client_tx
@@ -796,6 +835,15 @@ async fn handle_client_ws_message(
                 == Some("response.create");
 
             if is_response_create {
+                if current_turn.is_some() {
+                    send_ws_error(
+                        client_tx,
+                        "invalid_request_error",
+                        "A response is already in progress",
+                    )
+                    .await;
+                    return true;
+                }
                 let mut val = parsed.expect("checked Some");
                 let request_model = val
                     .get("model")
@@ -804,49 +852,73 @@ async fn handle_client_ws_message(
                     .to_string();
 
                 // Check Codex Stack (aggregation) routing on `model`.
-                let (target_provider, outbound_model, wire_text, is_bridged_stack) = if !matches!(
+                let is_stack = !matches!(
                     stack::decode(&AppType::Codex, &request_model),
                     Decoded::Plain
-                ) {
-                    match stack::resolve(
-                        &state.db,
-                        &crate::live::engine::DeviceStore::for_device(),
-                        &AppType::Codex,
-                        &request_model,
-                    ) {
-                        Ok(Resolved::Hit(target)) => {
-                            if provider_supports_upstream_websocket(&target.provider) {
-                                val["model"] = Value::String(target.upstream_model.clone());
-                                let rewritten =
-                                    serde_json::to_string(&val).unwrap_or_else(|_| text.clone());
-                                (target.provider, target.upstream_model, rewritten, false)
-                            } else {
-                                // Keep the original stacked model ID so `handle_responses`
-                                // resolves the exact same StackTarget, format transforms,
-                                // and usage attribution.
-                                (target.provider, target.upstream_model, text, true)
+                );
+                let (target_provider, mut outbound_model, mut wire_text, is_bridged_stack) =
+                    if is_stack {
+                        match stack::resolve(
+                            &state.db,
+                            &crate::live::engine::DeviceStore::for_device(),
+                            &AppType::Codex,
+                            &request_model,
+                        ) {
+                            Ok(Resolved::Hit(target)) => {
+                                if provider_supports_upstream_websocket(&target.provider) {
+                                    val["model"] = Value::String(target.upstream_model.clone());
+                                    let rewritten = serde_json::to_string(&val)
+                                        .unwrap_or_else(|_| text.clone());
+                                    (target.provider, target.upstream_model, rewritten, false)
+                                } else {
+                                    // Keep the original stacked model ID so `handle_responses`
+                                    // resolves the exact same StackTarget, format transforms,
+                                    // and usage attribution.
+                                    (target.provider, target.upstream_model, text, true)
+                                }
+                            }
+                            Ok(Resolved::Plain) => {
+                                (default_provider.clone(), request_model.clone(), text, false)
+                            }
+                            Ok(Resolved::Miss(miss)) => {
+                                let message = miss.message(&request_model);
+                                log::warn!("[Codex/WS] Stack model miss: {message}");
+                                send_ws_error(client_tx, "model_not_found", &message).await;
+                                return true;
+                            }
+                            Err(e) => {
+                                log::error!("[Codex/WS] Stack resolve error: {e}");
+                                send_ws_error(client_tx, "server_error", &e.to_string()).await;
+                                return false;
                             }
                         }
-                        Ok(Resolved::Plain) => {
-                            (default_provider.clone(), request_model.clone(), text, false)
-                        }
-                        Ok(Resolved::Miss(miss)) => {
-                            let message = miss.message(&request_model);
-                            log::warn!("[Codex/WS] Stack model miss: {message}");
-                            send_ws_error(client_tx, "model_not_found", &message).await;
-                            return true;
-                        }
-                        Err(e) => {
-                            log::error!("[Codex/WS] Stack resolve error: {e}");
-                            send_ws_error(client_tx, "server_error", &e.to_string()).await;
-                            return false;
-                        }
-                    }
-                } else {
-                    (default_provider.clone(), request_model.clone(), text, false)
-                };
+                    } else {
+                        (default_provider.clone(), request_model.clone(), text, false)
+                    };
 
-                if is_bridged_stack {
+                // Let the HTTP pipeline own requests requiring its bidirectional transforms.
+                let queue_enabled = !is_stack
+                    && state
+                        .db
+                        .get_proxy_config_for_app(&AppType::Codex)
+                        .await
+                        .is_ok_and(|cfg| cfg.auto_failover_enabled);
+                let bridge = queue_enabled || is_bridged_stack
+                    || target_provider.meta.as_ref().is_some_and(|meta| meta.local_proxy_request_overrides.is_some())
+                    || state.db.get_privacy_filter_config().map(|c| c.enabled).unwrap_or(true)
+                    || !super::providers::transform_codex_responses_namespace::namespace_restore_map(&val).is_empty()
+                    || !provider_supports_upstream_websocket(&target_provider);
+                if !can_continue(
+                    &val,
+                    bridge,
+                    upstream_provider_id.as_deref(),
+                    &target_provider.id,
+                ) {
+                    send_ws_error(client_tx, "invalid_request_error",
+                        "Cannot resume this response on a different connection. Resend full input without previous_response_id.").await;
+                    return true;
+                }
+                if bridge {
                     // Close any existing upstream WS and bridge this turn through the HTTP
                     // pipeline (supports Chat Completions / Anthropic / third-party relays).
                     if let Some(mut tx) = upstream_tx.take() {
@@ -862,10 +934,20 @@ async fn handle_client_ws_message(
                         log::warn!("[Codex/WS] Bridged Stack turn failed: {err}");
                         send_ws_error(client_tx, "upstream_error", &err).await;
                     }
-                    // End the WS cleanly after a stateless HTTP-bridged turn so Codex does not
-                    // send incremental `previous_response_id` diffs to a stateless backend.
-                    let _ = client_tx.send(AxumWsMessage::Close(None)).await;
-                    return false;
+                    return true;
+                }
+
+                if !is_stack {
+                    let (mapped, _, model) =
+                        super::model_mapper::apply_model_mapping(val, &target_provider);
+                    val = mapped;
+                    if let Some(model) = model {
+                        outbound_model = model;
+                        wire_text = val.to_string();
+                    }
+                }
+                if restore_summary(&mut val) {
+                    wire_text = val.to_string();
                 }
 
                 // Native upstream WebSocket path (Official / Codex OAuth / WS-capable provider).
@@ -884,6 +966,12 @@ async fn handle_client_ws_message(
                             *upstream_tx = Some(tx);
                             *upstream_rx = Some(rx);
                             *upstream_provider_id = Some(target_provider.id.clone());
+                            if !is_stack {
+                                state.current_providers.write().await.insert(
+                                    "codex".into(),
+                                    (target_provider.id.clone(), target_provider.name.clone()),
+                                );
+                            }
                         }
                         Err(e) => {
                             log::warn!("[Codex/WS] 上游 WebSocket 连接失败: {e}");
@@ -915,19 +1003,13 @@ async fn handle_client_ws_message(
 
             // Non-`response.create` text frames (e.g. `response.cancel`): forward if connected.
             if upstream_tx.is_none() {
-                match connect_upstream_ws(state, default_provider, uri, client_headers).await {
-                    Ok(ws_stream) => {
-                        let (tx, rx) = ws_stream.split();
-                        *upstream_tx = Some(tx);
-                        *upstream_rx = Some(rx);
-                        *upstream_provider_id = Some(default_provider.id.clone());
-                    }
-                    Err(e) => {
-                        log::warn!("[Codex/WS] 上游 WebSocket 连接失败: {e}");
-                        send_ws_error(client_tx, "upstream_connect_failed", &e.to_string()).await;
-                        return false;
-                    }
-                }
+                send_ws_error(
+                    client_tx,
+                    "invalid_request_error",
+                    "Expected response.create before control frames",
+                )
+                .await;
+                return true;
             }
             if let Some(tx) = upstream_tx.as_mut() {
                 if tx.send(TungMessage::Text(text)).await.is_err() {
@@ -974,6 +1056,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn incremental_input_requires_same_live_provider() {
+        let delta = serde_json::json!({"previous_response_id":"resp_1"});
+        assert!(can_continue(&delta, false, Some("a"), "a"));
+        assert!(!can_continue(&delta, false, Some("b"), "a"));
+        assert!(!can_continue(&delta, false, None, "a"));
+        assert!(!can_continue(&delta, true, Some("a"), "a"));
+        assert!(can_continue(&serde_json::json!({}), true, None, "a"));
+    }
+
+    #[test]
+    fn only_local_compaction_is_replayed() {
+        let local = crate::proxy::providers::codex_compaction::compaction_output_item("summary");
+        let foreign = serde_json::json!({"type":"compaction","encrypted_content":"opaque"});
+        let mut body = serde_json::json!({"input":[local,foreign.clone()]});
+        assert!(restore_summary(&mut body));
+        assert_eq!(body["input"][1], foreign);
+        assert!(!restore_summary(&mut body));
+    }
+
+    #[test]
     fn build_upstream_ws_url_handles_chatgpt_and_custom_urls() {
         assert_eq!(
             build_upstream_ws_url("https://chatgpt.com/backend-api/codex", None).unwrap(),
@@ -994,19 +1096,103 @@ mod tests {
     }
 
     #[test]
+    fn sse_preserves_utf8_at_every_chunk_boundary() {
+        let input = "data: 中文🚀\r\ndata: [DONE]\n".as_bytes();
+        for split in 0..=input.len() {
+            let mut buf = input[..split].to_vec();
+            let mut events = drain_sse_data_events(&mut buf);
+            buf.extend_from_slice(&input[split..]);
+            events.extend(drain_sse_data_events(&mut buf));
+            assert_eq!(events, vec!["中文🚀"], "split at byte {split}");
+            assert!(buf.is_empty());
+        }
+    }
+
+    #[test]
     fn drain_sse_data_events_extracts_complete_json_frames() {
-        let mut buf = String::from(
+        let buf = String::from(
             "event: response.created\ndata: {\"type\":\"response.created\"}\n\n\
              data: [DONE]\n\
              data: {\"type\":\"response.delta\"",
         );
+        let mut buf = buf.into_bytes();
         let first = drain_sse_data_events(&mut buf);
         assert_eq!(first, vec!["{\"type\":\"response.created\"}"]);
-        buf.push_str(",\"delta\":\"ok\"}\n");
+        buf.extend_from_slice(b",\"delta\":\"ok\"}\n");
         let second = drain_sse_data_events(&mut buf);
         assert_eq!(
             second,
             vec!["{\"type\":\"response.delta\",\"delta\":\"ok\"}"]
         );
+    }
+    #[tokio::test]
+    async fn codex_ws_two_turns_reuse_one_connection() {
+        use crate::{
+            database::Database,
+            proxy::{server::ProxyServer, types::ProxyConfig},
+        };
+        use tokio_tungstenite::{accept_async, connect_async};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let db = std::sync::Arc::new(Database::memory().unwrap());
+        let provider = Provider::with_id(
+            "ws-test".into(),
+            "Mock".into(),
+            serde_json::json!({
+               "base_url":format!("http://{addr}/v1"),
+               "auth":{"OPENAI_API_KEY":"mock-key"},
+               "config":"model_provider='mock'\n[model_providers.mock]\nsupports_websockets=true"
+            }),
+            None,
+        );
+        db.save_provider(&AppType::Codex, &provider).unwrap();
+        db.set_current_provider(&AppType::Codex, &provider.id)
+            .unwrap();
+        let proxy = ProxyServer::new(
+            ProxyConfig {
+                listen_port: 0,
+                ..Default::default()
+            },
+            db,
+            None,
+        );
+        let port = proxy.start().await.unwrap().port;
+        let peer = tokio::spawn(async move {
+            let mut ws = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            for i in 0..2 {
+                let msg = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let body: Value = serde_json::from_str(&msg).unwrap();
+                if i == 1 {
+                    assert_eq!(body["previous_response_id"], "resp_0");
+                    assert_eq!(body["input"], "delta");
+                }
+                ws.send(TungMessage::Text(serde_json::json!({"type":"response.completed","response":{"id":format!("resp_{i}")}}).to_string())).await.unwrap();
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (mut client, _) = connect_async(format!("ws://127.0.0.1:{port}/v1/responses"))
+                .await
+                .unwrap();
+            for i in 0..2 {
+                let mut req =
+                    serde_json::json!({"type":"response.create","model":"gpt-5","input":"history"});
+                if i == 1 {
+                    req["previous_response_id"] = "resp_0".into();
+                    req["input"] = "delta".into();
+                }
+                client
+                    .send(TungMessage::Text(req.to_string()))
+                    .await
+                    .unwrap();
+                let msg = client.next().await.unwrap().unwrap().into_text().unwrap();
+                assert!(msg.contains(&format!("resp_{i}")), "{msg}");
+            }
+            peer.await.unwrap();
+        })
+        .await
+        .unwrap();
+        proxy.stop().await.unwrap();
     }
 }
